@@ -12,7 +12,7 @@ struct ContentView: View {
                     .ignoresSafeArea()
                     .transition(.opacity)
 
-            case .starting, .updating:
+            case .starting, .installing, .updating:
                 LoadingView(message: manager.statusMessage)
 
             case .error(let msg):
