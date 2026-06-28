@@ -12,7 +12,9 @@ struct ContentView: View {
                     .ignoresSafeArea()
                     .transition(.opacity)
 
-            case .starting, .installing, .updating:
+            case .installing, .updating:
+                LoadingView(message: manager.statusMessage, showTimer: true)
+            case .starting:
                 LoadingView(message: manager.statusMessage)
 
             case .error(let msg):
@@ -81,6 +83,15 @@ struct N8NWebView: NSViewRepresentable {
 
 struct LoadingView: View {
     let message: String
+    let showTimer: Bool
+
+    init(message: String, showTimer: Bool = false) {
+        self.message = message
+        self.showTimer = showTimer
+    }
+
+    @State private var elapsed = 0
+    @State private var timer: Timer?
 
     var body: some View {
         VStack(spacing: 24) {
@@ -95,10 +106,31 @@ struct LoadingView: View {
                 .font(.headline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-                .frame(maxWidth: 320)
+                .frame(maxWidth: 440)
+                .lineLimit(2)
+
+            if showTimer && elapsed > 0 {
+                Text(elapsedString)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(NSColor.windowBackgroundColor))
+        .onAppear {
+            guard showTimer else { return }
+            elapsed = 0
+            timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+                elapsed += 1
+            }
+        }
+        .onDisappear { timer?.invalidate() }
+    }
+
+    private var elapsedString: String {
+        let m = elapsed / 60
+        let s = elapsed % 60
+        return m > 0 ? "\(m)m \(s)s" : "\(s)s"
     }
 }
 

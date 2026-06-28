@@ -153,7 +153,7 @@ class N8NManager: ObservableObject {
         proc.arguments = [
             npmCLI.path,
             isUpdate ? "update" : "install",
-            "--no-fund", "--no-audit", "--loglevel", "error",
+            "--no-fund", "--no-audit", "--loglevel", "info",
         ]
         proc.currentDirectoryURL = n8nDir
         proc.environment = buildEnv()
@@ -170,8 +170,27 @@ class N8NManager: ObservableObject {
         outPipe.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
             guard !data.isEmpty, let s = String(data: data, encoding: .utf8) else { return }
-            let line = s.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !line.isEmpty { DispatchQueue.main.async { self.statusMessage = line } }
+            for raw in s.components(separatedBy: .newlines) {
+                let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !line.isEmpty else { continue }
+                // Nur sinnvolle Zeilen zeigen
+                let show: String?
+                if line.hasPrefix("npm warn") || line.hasPrefix("npm notice") { continue }
+                else if line.contains("added ") && line.contains("package") { show = "✓ \(line)" }
+                else if line.contains("GET") && line.contains("registry.npmjs") {
+                    // "npm http fetch GET 200 https://registry.npmjs.org/n8n/-/n8n-1.2.3.tgz"
+                    let pkg = line.components(separatedBy: "/").last?
+                        .replacingOccurrences(of: ".tgz", with: "") ?? line
+                    show = "↓ \(pkg)"
+                }
+                else if line.hasPrefix("npm info timing") { continue }
+                else if line.hasPrefix("npm info") { show = line.replacingOccurrences(of: "npm info ", with: "") }
+                else { show = line }
+
+                if let msg = show {
+                    DispatchQueue.main.async { self.statusMessage = msg }
+                }
+            }
         }
         errPipe.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
