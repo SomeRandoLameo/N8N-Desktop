@@ -17,14 +17,19 @@ class N8NManager: ObservableObject {
         case error(String)
     }
 
+    // ~/Library/Application Support/N8NDesktop/
     private var installDir: URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return appSupport.appendingPathComponent("N8NDesktop", isDirectory: true)
     }
 
+    // Gebündeltes Node.js
     private var nodeBin: URL { installDir.appendingPathComponent("node/bin/node") }
-    private var npmCLI: URL { installDir.appendingPathComponent("node/lib/node_modules/npm/bin/npm-cli.js") }
-    private var n8nBin: URL { installDir.appendingPathComponent("n8n/bin/n8n") }
+    private var npmCLI: URL  { installDir.appendingPathComponent("node/lib/node_modules/npm/bin/npm-cli.js") }
+
+    // n8n lokales Package-Verzeichnis
+    private var n8nDir: URL   { installDir.appendingPathComponent("n8n") }
+    private var n8nScript: URL { n8nDir.appendingPathComponent("node_modules/n8n/bin/n8n") }
 
     private var isAppleSilicon: Bool {
         var val: Int32 = 0
@@ -59,7 +64,7 @@ class N8NManager: ObservableObject {
         stop()
         DispatchQueue.global(qos: .userInitiated).async {
             do {
-                try self.runNPMInstall()
+                try self.npmInstall(isUpdate: true)
                 self.launchN8N()
             } catch {
                 self.setState(.error(error.localizedDescription))
@@ -70,52 +75,43 @@ class N8NManager: ObservableObject {
     // MARK: - Setup
 
     private func setup() {
-        if let sysN8N = findSystemN8N() {
-            launchN8N(at: sysN8N)
-            return
-        }
-
-        if FileManager.default.fileExists(atPath: n8nBin.path) {
-            launchN8N()
-            return
-        }
-
-        // Erstinstallation
         do {
+            // Node.js herunterladen falls noch nicht vorhanden
             if !FileManager.default.fileExists(atPath: nodeBin.path) {
                 setState(.installing, message: "Node.js wird heruntergeladen…")
                 try downloadNode()
             }
-            setState(.installing, message: "n8n wird installiert (das dauert ein paar Minuten)…")
-            try runNPMInstall()
+
+            // n8n installieren falls noch nicht vorhanden
+            if !FileManager.default.fileExists(atPath: n8nScript.path) {
+                setState(.installing, message: "n8n wird installiert (kann einige Minuten dauern)…")
+                try npmInstall(isUpdate: false)
+            }
+
             launchN8N()
         } catch {
             setState(.error(error.localizedDescription))
         }
     }
 
-    // MARK: - Node Download
+    // MARK: - Node.js Download
 
     private func downloadNode() throws {
         let arch = isAppleSilicon ? "arm64" : "x64"
         let tarName = "node-v\(nodeVersion)-darwin-\(arch).tar.gz"
         guard let url = URL(string: "https://nodejs.org/dist/v\(nodeVersion)/\(tarName)") else {
-            throw makeError("Ungültige Node.js Download-URL")
+            throw err("Ungültige Node.js URL")
         }
 
-        let semaphore = DispatchSemaphore(value: 0)
-        var downloadedURL: URL?
-        var downloadError: Error?
+        // Synchroner Download
+        let sem = DispatchSemaphore(value: 0)
+        var tmpURL: URL?
+        var dlErr: Error?
+        URLSession.shared.downloadTask(with: url) { u, _, e in tmpURL = u; dlErr = e; sem.signal() }.resume()
+        sem.wait()
 
-        URLSession.shared.downloadTask(with: url) { tmpURL, _, err in
-            downloadedURL = tmpURL
-            downloadError = err
-            semaphore.signal()
-        }.resume()
-        semaphore.wait()
-
-        if let err = downloadError { throw err }
-        guard let tmpURL = downloadedURL else { throw makeError("Download fehlgeschlagen") }
+        if let e = dlErr { throw e }
+        guard let tmp = tmpURL else { throw err("Download-Datei nicht gefunden") }
 
         let nodeDir = installDir.appendingPathComponent("node")
         try? FileManager.default.removeItem(at: nodeDir)
@@ -123,92 +119,102 @@ class N8NManager: ObservableObject {
 
         let tar = Process()
         tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-        tar.arguments = ["-xzf", tmpURL.path, "--strip-components=1", "-C", nodeDir.path]
+        tar.arguments = ["-xzf", tmp.path, "--strip-components=1", "-C", nodeDir.path]
         try tar.run()
         tar.waitUntilExit()
 
         guard tar.terminationStatus == 0 else {
-            throw makeError("Node.js entpacken fehlgeschlagen (exit \(tar.terminationStatus))")
+            throw err("Node.js entpacken fehlgeschlagen (exit \(tar.terminationStatus))")
         }
     }
 
-    // MARK: - npm install n8n
+    // MARK: - npm install (lokal, kein --global)
 
-    private func runNPMInstall() throws {
+    private func npmInstall(isUpdate: Bool) throws {
         guard FileManager.default.fileExists(atPath: nodeBin.path) else {
-            throw makeError("Node.js binary nicht gefunden — bitte App neu starten")
+            throw err("Node.js binary nicht gefunden")
         }
 
-        let n8nPrefix = installDir.appendingPathComponent("n8n")
-        try FileManager.default.createDirectory(at: n8nPrefix, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: n8nDir, withIntermediateDirectories: true)
+
+        // Minimale package.json schreiben
+        let pkg = """
+        {
+          "name": "n8n-desktop",
+          "private": true,
+          "dependencies": { "n8n": "latest" }
+        }
+        """
+        try pkg.write(to: n8nDir.appendingPathComponent("package.json"),
+                      atomically: true, encoding: .utf8)
 
         let proc = Process()
         proc.executableURL = nodeBin
         proc.arguments = [
-            npmCLI.path, "install", "-g", "n8n@latest",
-            "--prefix", n8nPrefix.path,
-            "--no-fund", "--no-audit",
+            npmCLI.path,
+            isUpdate ? "update" : "install",
+            "--no-fund", "--no-audit", "--loglevel", "error",
         ]
+        proc.currentDirectoryURL = n8nDir
         proc.environment = buildEnv()
 
-        // Stdout live → statusMessage; stderr separat für Fehlerdiagnose
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
-        proc.standardOutput = stdoutPipe
-        proc.standardError = stderrPipe
+        // stdout → live in statusMessage, stderr → Puffer für Fehlerdiagnose
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError  = errPipe
 
-        stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
+        var stderrBuf = ""
+        let lock = NSLock()
+
+        outPipe.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
-            guard !data.isEmpty, let line = String(data: data, encoding: .utf8) else { return }
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                DispatchQueue.main.async { self.statusMessage = trimmed }
-            }
+            guard !data.isEmpty, let s = String(data: data, encoding: .utf8) else { return }
+            let line = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !line.isEmpty { DispatchQueue.main.async { self.statusMessage = line } }
         }
-        // stderr leeren damit der Prozess nicht blockiert
-        stderrPipe.fileHandleForReading.readabilityHandler = { handle in _ = handle.availableData }
+        errPipe.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            guard !data.isEmpty, let s = String(data: data, encoding: .utf8) else { return }
+            lock.lock(); stderrBuf += s; lock.unlock()
+        }
 
         try proc.run()
         proc.waitUntilExit()
 
-        stdoutPipe.fileHandleForReading.readabilityHandler = nil
-        stderrPipe.fileHandleForReading.readabilityHandler = nil
+        outPipe.fileHandleForReading.readabilityHandler = nil
+        errPipe.fileHandleForReading.readabilityHandler = nil
 
         guard proc.terminationStatus == 0 else {
-            // Stderr für Fehlermeldung nachlesen
-            let errOutput = String(
-                data: stderrPipe.fileHandleForReading.readDataToEndOfFile(),
-                encoding: .utf8
-            ) ?? ""
-            throw makeError("npm install fehlgeschlagen (exit \(proc.terminationStatus))\n\(errOutput)")
+            let details = lock.withLock { stderrBuf }.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw err("npm install fehlgeschlagen (exit \(proc.terminationStatus))\n\n\(details)")
         }
 
-        guard FileManager.default.fileExists(atPath: n8nBin.path) else {
-            throw makeError("n8n binary nach Installation nicht gefunden unter \(n8nBin.path)")
+        guard FileManager.default.fileExists(atPath: n8nScript.path) else {
+            throw err("n8n binary nach Installation nicht gefunden:\n\(n8nScript.path)")
         }
     }
 
-    // MARK: - Launch n8n
+    // MARK: - n8n starten
 
-    private func launchN8N(at execURL: URL? = nil) {
-        let url = execURL ?? n8nBin
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            setState(.error("n8n binary nicht gefunden unter:\n\(url.path)"))
+    private func launchN8N() {
+        guard FileManager.default.fileExists(atPath: n8nScript.path) else {
+            setState(.error("n8n script nicht gefunden:\n\(n8nScript.path)"))
             return
         }
 
         setState(.starting, message: "n8n wird gestartet…")
 
         let proc = Process()
-        proc.executableURL = url
-        proc.arguments = ["start"]
+        // node <n8n-script> start  → kein Shebang-Problem, kein PATH-Lookup
+        proc.executableURL = nodeBin
+        proc.arguments = [n8nScript.path, "start"]
         proc.environment = buildEnv()
 
-        // Pipes leeren damit n8n nicht blockiert
         let pipe = Pipe()
         proc.standardOutput = pipe
-        proc.standardError = pipe
-        pipe.fileHandleForReading.readabilityHandler = { handle in _ = handle.availableData }
+        proc.standardError  = pipe
+        pipe.fileHandleForReading.readabilityHandler = { h in _ = h.availableData }
 
         do {
             try proc.run()
@@ -233,7 +239,7 @@ class N8NManager: ObservableObject {
             URLSession.shared.dataTask(with: url) { [weak self] data, response, _ in
                 guard let self else { return }
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-                let body = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                let body   = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
                 if status == 200 && !body.hasPrefix("Cannot GET") {
                     self.setState(.running, message: "n8n läuft auf Port \(self.port)")
                 } else {
@@ -246,21 +252,17 @@ class N8NManager: ObservableObject {
 
     // MARK: - Helpers
 
-    private func findSystemN8N() -> URL? {
-        ["/opt/homebrew/bin/n8n", "/usr/local/bin/n8n"]
-            .map { URL(fileURLWithPath: $0) }
-            .first { FileManager.default.fileExists(atPath: $0.path) }
-    }
-
     private func buildEnv() -> [String: String] {
         var env = ProcessInfo.processInfo.environment
-        let nodeBinDir = installDir.appendingPathComponent("node/bin").path
-        env["PATH"] = "\(nodeBinDir):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-        env["N8N_PORT"] = String(port)
-        env["N8N_HOST"] = "localhost"
-        env["N8N_PROTOCOL"] = "http"
-        env["N8N_SECURE_COOKIE"] = "false"
+        let nodeBinPath = installDir.appendingPathComponent("node/bin").path
+        env["PATH"] = "\(nodeBinPath):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        env["N8N_PORT"]           = String(port)
+        env["N8N_HOST"]           = "localhost"
+        env["N8N_PROTOCOL"]       = "http"
+        env["N8N_SECURE_COOKIE"]  = "false"
         env["N8N_RUNNERS_ENABLED"] = "true"
+        // n8n data dir explizit setzen
+        env["N8N_USER_FOLDER"] = installDir.appendingPathComponent("data").path
         return env
     }
 
@@ -271,7 +273,7 @@ class N8NManager: ObservableObject {
         }
     }
 
-    private func makeError(_ msg: String) -> NSError {
+    private func err(_ msg: String) -> NSError {
         NSError(domain: "N8NDesktop", code: 1, userInfo: [NSLocalizedDescriptionKey: msg])
     }
 }
