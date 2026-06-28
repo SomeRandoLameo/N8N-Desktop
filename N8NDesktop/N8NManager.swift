@@ -177,26 +177,43 @@ class N8NManager: ObservableObject {
         proc.standardOutput = pipe
         proc.standardError = pipe
 
-        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            guard let self else { return }
-            let data = handle.availableData
-            guard !data.isEmpty, let line = String(data: data, encoding: .utf8) else { return }
-            if line.contains("Editor is now accessible") || line.contains("n8n ready") || line.contains("Listening on") {
-                self.setState(.running, message: "n8n läuft auf Port \(self.port)")
-            }
+        pipe.fileHandleForReading.readabilityHandler = { handle in
+            _ = handle.availableData  // Pipe geleert halten damit der Prozess nicht blockiert
         }
 
         do {
             try proc.run()
             n8nProcess = proc
-            // Fallback: nach 15 Sek als laufend markieren falls kein Log-Signal kommt
-            DispatchQueue.global().asyncAfter(deadline: .now() + 15) { [weak self] in
-                guard let self, case .starting = self.state else { return }
-                self.setState(.running, message: "n8n läuft auf Port \(self.port)")
-            }
+            pollUntilReady()
         } catch {
             setState(.error(error.localizedDescription))
         }
+    }
+
+    // MARK: - HTTP Polling
+
+    private func pollUntilReady() {
+        guard let url = URL(string: "http://localhost:\(port)/") else { return }
+        let deadline = Date().addingTimeInterval(180)
+
+        func attempt() {
+            guard Date() < deadline else {
+                setState(.running, message: "n8n läuft auf Port \(port)")
+                return
+            }
+            URLSession.shared.dataTask(with: url) { [weak self] data, response, _ in
+                guard let self else { return }
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                let body = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                if status == 200 && !body.hasPrefix("Cannot GET") {
+                    self.setState(.running, message: "n8n läuft auf Port \(self.port)")
+                } else {
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 2) { attempt() }
+                }
+            }.resume()
+        }
+        // Erste Prüfung nach 3 Sek – n8n braucht immer einen Moment
+        DispatchQueue.global().asyncAfter(deadline: .now() + 3) { attempt() }
     }
 
     // MARK: - Helpers
