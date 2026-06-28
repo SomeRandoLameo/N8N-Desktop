@@ -123,13 +123,17 @@ struct ErrorView: View {
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 400)
 
-            if message.contains("nicht gefunden") {
-                Text("Terminal: npm install -g n8n")
-                    .font(.system(.body, design: .monospaced))
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
-                    .background(Color(NSColor.textBackgroundColor))
-                    .cornerRadius(8)
+            if message.contains("npm install fehlgeschlagen") || message.contains("binary nicht gefunden") {
+                ScrollView {
+                    Text(message)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
+                }
+                .frame(maxWidth: 500, maxHeight: 120)
+                .background(Color(NSColor.textBackgroundColor))
+                .cornerRadius(8)
             }
 
             Button("Erneut versuchen", action: onRetry)
