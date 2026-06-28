@@ -135,7 +135,7 @@ class N8NManager: ObservableObject {
         let proc = Process()
         proc.executableURL = nodeBin
         proc.arguments = [npmCLI.path, "install", "-g",
-                          update ? "n8n@latest" : "n8n",
+                          "n8n@latest",
                           "--prefix", n8nPrefix.path,
                           "--no-fund", "--no-audit"]
         proc.environment = buildEnv()
